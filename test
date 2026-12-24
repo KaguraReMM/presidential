@@ -2,8 +2,11 @@
 # requires: aiohttp
 
 import asyncio
+import json
 import logging
 import secrets
+from urllib.parse import urlparse
+
 import aiohttp
 from .. import loader, utils
 
@@ -19,6 +22,30 @@ DEFAULT_FP = (
 )
 
 
+def _parse_proxy(proxy_url: str) -> dict:
+    parsed = urlparse(proxy_url.strip())
+    scheme = (parsed.scheme or "http").lower()
+    if scheme.startswith("socks5"):
+        proxy_type = "socks5"
+    elif scheme.startswith("socks4"):
+        proxy_type = "socks4"
+    elif scheme == "https":
+        proxy_type = "https"
+    else:
+        proxy_type = "http"
+
+    task_proxy = {
+        "proxyType": proxy_type,
+        "proxyAddress": parsed.hostname or "",
+        "proxyPort": parsed.port or 0,
+    }
+    if parsed.username:
+        task_proxy["proxyLogin"] = parsed.username
+    if parsed.password:
+        task_proxy["proxyPassword"] = parsed.password
+    return task_proxy
+
+
 @loader.tds
 class SmmNakrutkaMod(loader.Module):
     """Модуль для таймера, решения SmartCaptcha и отправки формы Tilda"""
@@ -29,7 +56,10 @@ class SmmNakrutkaMod(loader.Module):
         "started": "<b>Запущено:</b> <code>{}</code> потоков | <b>Цель:</b> <code>{}</code>",
         "stopped": "<b>Остановлено потоков:</b> <code>{}</code>",
         "no_tasks": "<b>Нет активных потоков.</b>",
-        "status": "<b>Активно:</b> <code>{}</code> | <b>Успешно:</b> <code>{}</code> | <b>Ошибок:</b> <code>{}</code>\n<b>Последний ответ:</b> <code>{}</code>",
+        "status": (
+            "<b>Активно:</b> <code>{}</code> | <b>Успешно:</b> <code>{}</code> | <b>Ошибок:</b> <code>{}</code>\n"
+            "<b>needcaptcha:</b> <code>{}</code> | <b>Последний ответ:</b> <code>{}</code>"
+        ),
         "no_key": "<b>Укажи API-ключ капчи в конфиге:</b> <code>.config SmmNakrutka</code>",
     }
 
@@ -37,6 +67,8 @@ class SmmNakrutkaMod(loader.Module):
         self.config = loader.ModuleConfig(
             loader.ConfigValue("captcha_provider", "rucaptcha", "Провайдер: rucaptcha или 2captcha"),
             loader.ConfigValue("captcha_api_key", "", "API-ключ сервиса капчи", validator=loader.validators.Hidden()),
+            loader.ConfigValue("captcha_mode", "auto", "Режим капчи: auto (по needcaptcha), always, never"),
+            loader.ConfigValue("captcha_send_user_agent", True, "Передавать userAgent в задачу капчи"),
             loader.ConfigValue("smartcaptcha_sitekey", DEFAULT_SITEKEY, "Sitekey Yandex SmartCaptcha"),
             loader.ConfigValue("captcha_field_name", "smart-token", "Имя поля токена капчи (если проверяется)"),
             loader.ConfigValue("timer_url", "https://smmbakparse.ru/php/countTimePermission.php", "URL таймера"),
@@ -59,9 +91,14 @@ class SmmNakrutkaMod(loader.Module):
             loader.ConfigValue("proxies", [], "Список прокси", validator=loader.validators.Series()),
         )
         self.tasks = []
-        self.stats = {"success": 0, "errors": 0, "last_resp": "-"}
+        self.stats = {"success": 0, "errors": 0, "last_resp": "-", "needcaptcha": "?"}
 
-    async def solve_smartcaptcha(self, session: aiohttp.ClientSession) -> str:
+    async def solve_smartcaptcha(
+        self,
+        session: aiohttp.ClientSession,
+        proxy: str | None = None,
+        user_agent: str | None = None,
+    ) -> str:
         provider = (self.config["captcha_provider"] or "rucaptcha").strip().lower()
         api_key = (self.config["captcha_api_key"] or "").strip()
         sitekey = (self.config["smartcaptcha_sitekey"] or "").strip()
@@ -69,17 +106,28 @@ class SmmNakrutkaMod(loader.Module):
             raise RuntimeError("Не задан smartcaptcha_sitekey")
 
         base = "https://api.2captcha.com" if provider == "2captcha" else "https://api.rucaptcha.com"
+
+        task: dict = {
+            "websiteURL": self.config["page_url"],
+            "websiteKey": sitekey,
+        }
+        if user_agent and self.config["captcha_send_user_agent"]:
+            task["userAgent"] = user_agent
+
+        if proxy:
+            task["type"] = "YandexSmartCaptchaTask"
+            task.update(_parse_proxy(proxy))
+        else:
+            task["type"] = "YandexSmartCaptchaTaskProxyless"
+
         create_payload = {
             "clientKey": api_key,
-            "task": {
-                "type": "YandexSmartCaptchaTaskProxyless",
-                "websiteURL": self.config["page_url"],
-                "websiteKey": sitekey,
-            },
+            "task": task,
         }
         async with session.post(f"{base}/createTask", json=create_payload, timeout=25) as r:
             data = await r.json(content_type=None)
         if data.get("errorId") != 0:
+            logger.warning("Captcha createTask raw response: %s", {k: v for k, v in data.items() if k != "clientKey"})
             raise RuntimeError(f"Captcha createTask: {data.get('errorDescription')}")
         task_id = data["taskId"]
 
@@ -98,18 +146,24 @@ class SmmNakrutkaMod(loader.Module):
                     raise RuntimeError("Пустой токен капчи")
                 return token
             if res.get("errorId") != 0:
+                logger.warning("Captcha getTaskResult raw response: %s", res)
                 raise RuntimeError(f"Captcha getTaskResult: {res.get('errorDescription')}")
         raise TimeoutError("Таймаут решения капчи")
 
     async def worker(self, worker_id: int, target_link: str, proxy: str = None):
         session_token = secrets.token_hex(10)
+        user_agent = (
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36"
+        )
         headers = {
-            "User-Agent": "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Mobile Safari/537.36",
+            "User-Agent": user_agent,
             "Origin": "https://smmnakrutka.ru",
             "Referer": "https://smmnakrutka.ru/",
         }
         try:
             async with aiohttp.ClientSession(headers=headers) as session:
+                need_captcha = True
                 for _ in range(self.config["ping_count"]):
                     await asyncio.sleep(self.config["ping_interval_sec"])
                     async with session.post(
@@ -119,9 +173,21 @@ class SmmNakrutkaMod(loader.Module):
                         proxy=proxy,
                         timeout=20,
                     ) as resp:
-                        await resp.text()
+                        raw = await resp.text()
+                        if '"needcaptcha"' in raw:
+                            try:
+                                parsed = json.loads(raw)
+                                if "needcaptcha" in parsed:
+                                    need_captcha = bool(int(parsed["needcaptcha"]))
+                                    self.stats["needcaptcha"] = int(need_captcha)
+                            except Exception:
+                                pass
 
-                token = await self.solve_smartcaptcha(session)
+                mode = (self.config["captcha_mode"] or "auto").strip().lower()
+                token = ""
+                should_solve = mode == "always" or (mode == "auto" and need_captcha)
+                if should_solve:
+                    token = await self.solve_smartcaptcha(session, proxy=proxy, user_agent=user_agent)
 
                 payload = {
                     "formservices[]": self.config["formservice"],
@@ -149,7 +215,7 @@ class SmmNakrutkaMod(loader.Module):
                     "tildaspec-cookie": self.config["tildaspec_cookie"],
                 }
                 field_name = (self.config["captcha_field_name"] or "").strip()
-                if field_name:
+                if field_name and token:
                     payload[field_name] = token
 
                 async with session.post(
@@ -179,7 +245,9 @@ class SmmNakrutkaMod(loader.Module):
         if not args:
             await utils.answer(message, self.strings["no_args"])
             return
-        if not (self.config["captcha_api_key"] or "").strip():
+        if (self.config["captcha_mode"] or "auto").strip().lower() != "never" and not (
+            self.config["captcha_api_key"] or ""
+        ).strip():
             await utils.answer(message, self.strings["no_key"])
             return
         target_link = args[0]
@@ -208,5 +276,11 @@ class SmmNakrutkaMod(loader.Module):
         active = len([t for t in self.tasks if not t.done()])
         await utils.answer(
             message,
-            self.strings["status"].format(active, self.stats["success"], self.stats["errors"], self.stats["last_resp"]),
+            self.strings["status"].format(
+                active,
+                self.stats["success"],
+                self.stats["errors"],
+                self.stats["needcaptcha"],
+                self.stats["last_resp"],
+            ),
         )
